@@ -146,12 +146,13 @@ impl MockServerBuilder {
             RequestRecording::Disabled
         };
 
-        let rustls_config = RustlsConfig::from_der(
-            vec![certs.server_cert_der, certs.root_cert_der],
-            certs.server_keypair_der,
-        )
-        .await
-        .expect("Failed to parse TLS configuration from DER data");
+        // Respect an existing process-wide provider; otherwise use axum-server's default
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let rustls_config =
+            RustlsConfig::from_der(certs.server_cert_chain_der, certs.server_keypair_der)
+                .await
+                .expect("Failed to parse TLS configuration from DER data");
 
         BareMockServer::start(
             listener,

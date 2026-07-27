@@ -7,15 +7,17 @@ use std::{
     net::IpAddr,
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
 };
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose,
-    IsCa, KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType, SerialNumber, SignatureAlgorithm,
+    IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber,
+    SignatureAlgorithm,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-pub const DEFAULT_ALGORITHM: &SignatureAlgorithm = &PKCS_ED25519;
+pub const DEFAULT_ALGORITHM: &SignatureAlgorithm = &PKCS_ECDSA_P256_SHA256;
 
 const ISSUER_KEY_USAGES: &[KeyUsagePurpose; 7] = &[
     KeyUsagePurpose::CrlSign,
@@ -43,8 +45,8 @@ static SERIAL_NUMBER: AtomicU64 = AtomicU64::new(1);
 pub struct MockServerTlsConfig {
     /// Root CA certificate in DER format.
     pub root_cert_der: Vec<u8>,
-    /// Server certificate in DER format.
-    pub server_cert_der: Vec<u8>,
+    /// Server certificate chain in DER format, starting with the leaf certificate.
+    pub server_cert_chain_der: Vec<Vec<u8>>,
     /// Server keypair in DER format.
     pub server_keypair_der: Vec<u8>,
 }
@@ -53,12 +55,12 @@ impl MockServerTlsConfig {
     #[inline]
     pub fn from_der(
         root_cert_der: Vec<u8>,
-        server_cert_der: Vec<u8>,
+        server_cert_chain_der: Vec<Vec<u8>>,
         server_keypair_der: Vec<u8>,
     ) -> Self {
         Self {
             root_cert_der,
-            server_cert_der,
+            server_cert_chain_der,
             server_keypair_der,
         }
     }
@@ -74,9 +76,16 @@ impl MockServerTlsConfig {
         let root_cert_der = CertificateDer::from_pem_slice(&root_cert_pem)
             .expect("Failed to parse root certificate from PEM")
             .to_vec();
-        let server_cert_der = CertificateDer::from_pem_slice(&server_cert_pem)
-            .expect("Failed to parse server certificate from PEM")
-            .to_vec();
+        let server_cert_chain_der = CertificateDer::pem_slice_iter(&server_cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("Failed to parse server certificate chain from PEM")
+            .into_iter()
+            .map(|cert| cert.to_vec())
+            .collect::<Vec<_>>();
+        assert!(
+            !server_cert_chain_der.is_empty(),
+            "Failed to parse server certificate chain from PEM: no certificates found"
+        );
         let server_keypair_der = PrivateKeyDer::from_pem_slice(&server_keypair_pem)
             .expect("Failed to parse server key from PEM")
             .secret_der()
@@ -84,7 +93,7 @@ impl MockServerTlsConfig {
 
         Self {
             root_cert_der,
-            server_cert_der,
+            server_cert_chain_der,
             server_keypair_der,
         }
     }
@@ -96,6 +105,7 @@ impl MockServerTlsConfig {
 /// server.
 pub struct MockTlsCertificates {
     pub root_cert: Certificate,
+    pub root_keypair: KeyPair,
     pub server_cert: Certificate,
     pub server_keypair: KeyPair,
 }
@@ -103,8 +113,7 @@ pub struct MockTlsCertificates {
 impl MockTlsCertificates {
     /// Generate server certificates and keypair with "localhost" and "127.0.0.1" as hostnames.
     ///
-    /// Ed25519 is used as the default signature algorithm.
-    // On the good old M1 processor it takes ~77 µs
+    /// ECDSA P-256 with SHA-256 is used as the default signature algorithm.
     #[inline]
     pub fn random() -> Self {
         Self::random_with_hostnames(default_hostnames())
@@ -112,13 +121,18 @@ impl MockTlsCertificates {
 
     /// Generate server certificates and key with custom hostnames and IPs.
     pub fn random_with_hostnames(hostnames: impl Into<Vec<SanType>>) -> Self {
-        let (root_cert, root_key) = gen_root_cert(DEFAULT_ALGORITHM);
+        let (root_cert, root_keypair) = gen_root_cert(DEFAULT_ALGORITHM);
         // We do not bother to have an intermediate certificate because CAs use them for flexibility only.
-        let (server_cert, server_keypair) =
-            gen_server_cert(&root_cert, &root_key, DEFAULT_ALGORITHM, hostnames.into());
+        let (server_cert, server_keypair) = gen_server_cert(
+            &root_cert,
+            &root_keypair,
+            DEFAULT_ALGORITHM,
+            hostnames.into(),
+        );
 
         Self {
             root_cert,
+            root_keypair,
             server_cert,
             server_keypair,
         }
@@ -149,9 +163,10 @@ impl MockTlsCertificates {
     /// Each invocation generates a new keypair and a certificate.
     #[inline]
     pub fn generate_client_cert(&self, email: &str) -> (Certificate, KeyPair) {
+        // Client certificates must be signed by the CA, not the server leaf
         gen_client_cert(
-            &self.server_cert,
-            &self.server_keypair,
+            &self.root_cert,
+            &self.root_keypair,
             DEFAULT_ALGORITHM,
             email,
         )
@@ -162,7 +177,7 @@ impl MockTlsCertificates {
     pub fn get_server_config(&self) -> MockServerTlsConfig {
         MockServerTlsConfig {
             root_cert_der: self.root_cert.der().to_vec(),
-            server_cert_der: self.server_cert.der().to_vec(),
+            server_cert_chain_der: vec![self.server_cert.der().to_vec()],
             server_keypair_der: self.server_keypair.serialize_der(),
         }
     }
@@ -208,7 +223,11 @@ fn gen_server_cert(
     params.serial_number = Some(SerialNumber::from_slice(&serial.to_be_bytes()[..]));
     params.is_ca = IsCa::NoCa;
     params.key_usages = EE_KEY_USAGES.to_vec();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.subject_alt_names = hostnames;
+    let now = SystemTime::now();
+    params.not_before = (now - Duration::from_secs(60)).into();
+    params.not_after = (now + Duration::from_secs(30 * 24 * 60 * 60)).into();
 
     let cert = params
         .signed_by(&keypair, signer_cert, signer_keypair)
