@@ -58,5 +58,8 @@ async fn hello_reqwest_http2() {
 
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.version(), reqwest::Version::HTTP_2);
-    assert_eq!(resp.headers().get("x-version").unwrap().to_str().unwrap(), "HTTP/2.0");
+    assert_eq!(
+        resp.headers().get("x-version").unwrap().to_str().unwrap(),
+        "HTTP/2.0"
+    );
 }

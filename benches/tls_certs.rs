@@ -16,7 +16,7 @@ pub fn tls_mock_tls_certificates_new(c: &mut Criterion) {
 pub fn tls_mock_tls_certificates_client(c: &mut Criterion) {
     let mock_tls_certificates = MockTlsCertificates::random();
     c.bench_function("MockTlsCertificates::gen_client", |b| {
-        b.iter(|| mock_tls_certificates.gen_client_cert("user@myserver.test"))
+        b.iter(|| mock_tls_certificates.generate_client_cert("user@myserver.test"))
     });
 }
 
